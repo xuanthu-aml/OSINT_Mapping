@@ -49,12 +49,14 @@ int main(int argc, char* argv[]) {
     std::string curr_snapshot = "snapshot_curr.json";
     OnlineOptions opt;
     bool explicit_prev = false;
+    bool force_update_snapshot = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--input" && i + 1 < argc) input_json = argv[++i];
         else if (arg == "--prev-snapshot" && i + 1 < argc) { prev_snapshot = argv[++i]; explicit_prev = true; }
         else if (arg == "--snapshot" && i + 1 < argc) curr_snapshot = argv[++i];
+        else if (arg == "--force-update-snapshot") force_update_snapshot = true;
         else if (arg == "--online-ct") opt.ct = true;
         else if (arg == "--online-docs") opt.docs = true;
         else if (arg == "--online-emails") opt.emails = true;
@@ -66,15 +68,16 @@ int main(int argc, char* argv[]) {
         else if (arg == "--show-emails") opt.show_emails = true;
         else if (arg == "--help" || arg == "-h") {
             std::cout << "Cách dùng: ./easm [--input file.json] [--prev-snapshot file] [--snapshot file]\n"
-                      << "  --online-ct       Thu thập subdomain & TLS cert từ crt.sh\n"
-                      << "  --online-dns      Phân giải DNS (DoH A/AAAA), phát hiện wildcard DNS và tra ASN\n"
-                      << "  --online-ports    Tra cổng/dịch vụ & CVE thụ động qua Shodan InternetDB (không cần API key)\n"
-                      << "  --verify-takeover Kiểm tra chủ động dấu hiệu subdomain takeover qua HTTP (chỉ bật khi được phép)\n"
-                      << "  --online-docs     Thu thập tài liệu công khai từ Wayback Machine\n"
-                      << "  --online-emails   Thu thập email qua Hunter (cần HUNTER_API_KEY)\n"
-                      << "  --online-leaks    Tra rò rỉ qua HIBP (cần HIBP_API_KEY)\n"
-                      << "  --online-code     Tìm mã công khai qua GitHub (cần GITHUB_TOKEN)\n"
-                      << "  --show-emails     Hiển thị đầy đủ địa chỉ email thay vì che\n";
+                      << "  --online-ct             Thu thập subdomain & TLS cert từ crt.sh\n"
+                      << "  --online-dns            Phân giải DNS (DoH A/AAAA, tự thử lại), phát hiện wildcard DNS và tra ASN\n"
+                      << "  --online-ports          Tra cổng/dịch vụ & CVE thụ động qua Shodan InternetDB (không cần API key)\n"
+                      << "  --verify-takeover       Kiểm tra chủ động dấu hiệu subdomain takeover qua HTTP (chỉ bật khi được phép)\n"
+                      << "  --online-docs           Thu thập tài liệu công khai từ Wayback Machine\n"
+                      << "  --online-emails         Thu thập email qua Hunter (cần HUNTER_API_KEY)\n"
+                      << "  --online-leaks          Tra rò rỉ qua HIBP (cần HIBP_API_KEY)\n"
+                      << "  --online-code           Tìm mã công khai qua GitHub (cần GITHUB_TOKEN)\n"
+                      << "  --force-update-snapshot Chủ động cập nhật snapshot mốc ngay cả khi có nguồn online bị lỗi\n"
+                      << "  --show-emails           Hiển thị đầy đủ địa chỉ email thay vì che\n";
             return 0;
         }
         else {
@@ -102,13 +105,17 @@ int main(int argc, char* argv[]) {
         engine.graph().export_cypher("easm_knowledge_graph.cypher");
 
         const bool incomplete = Utils::source_failures() > 0;
-        if (incomplete) {
-            diff["note"] = "Một số nguồn online bị lỗi: kết quả chưa đầy đủ, giữ nguyên snapshot mốc trước (nếu có).";
+        if (incomplete && !force_update_snapshot) {
+            diff["note"] = "Một số nguồn online bị lỗi: kết quả chưa đầy đủ, giữ nguyên snapshot mốc trước (dùng --force-update-snapshot để ghi đè mốc).";
             std::cerr << "[WARN] " << diff["note"].get<std::string>() << "\n";
             if (!std::filesystem::exists(curr_snapshot) || SnapshotManager::is_incomplete_snapshot(curr_snapshot)) {
                 SnapshotManager::save_snapshot(curr_snapshot, engine.graph(), true);
             }
         } else {
+            if (incomplete) {
+                diff["note"] = "Một số nguồn online bị lỗi: đã cập nhật snapshot mốc theo tùy chọn --force-update-snapshot (đánh dấu incomplete).";
+                std::cerr << "[WARN] " << diff["note"].get<std::string>() << "\n";
+            }
             if (!explicit_prev && std::filesystem::exists(curr_snapshot)) {
                 std::error_code ec;
                 if (!std::filesystem::exists(prev_snapshot) ||
@@ -117,7 +124,7 @@ int main(int argc, char* argv[]) {
                                                std::filesystem::copy_options::overwrite_existing);
                 }
             }
-            SnapshotManager::save_snapshot(curr_snapshot, engine.graph(), false);
+            SnapshotManager::save_snapshot(curr_snapshot, engine.graph(), incomplete);
         }
         std::ofstream diff_out("snapshot_diff.json");
         diff_out << diff.dump(2);

@@ -76,14 +76,23 @@ private:
         return r.is_object() && r.contains("Answer") && r["Answer"].is_array() && !r["Answer"].empty();
     }
 
-    // DNS-over-HTTPS qua resolver công cộng; trả null nếu lỗi
+    // DNS-over-HTTPS qua resolver công cộng (thử lại 1 lần nếu lỗi tạm thời/SERVFAIL); trả null nếu lỗi
     static json doh(const std::string& name, const char* type) {
-        std::string body = passive_http_get("https://dns.google/resolve?name=" + name + "&type=" + type, "DNS");
-        if (body.empty()) return json();  // passive_http_get đã tăng source_failures()
-        json r = json::parse(body, nullptr, false);
-        int status = r.is_object() ? r.value("Status", -1) : -1;
-        if (status != 0 && status != 3) { ++Utils::source_failures(); return json(); }  // 3 = NXDOMAIN
-        return r;
+        const std::string url = "https://dns.google/resolve?name=" + name + "&type=" + type;
+        const int failures_before = Utils::source_failures();
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            std::string body = passive_http_get(url, "DNS");
+            if (!body.empty()) {
+                json r = json::parse(body, nullptr, false);
+                int status = r.is_object() ? r.value("Status", -1) : -1;
+                if (status == 0 || status == 3) {  // 0 = NOERROR, 3 = NXDOMAIN
+                    Utils::source_failures() = failures_before;
+                    return r;
+                }
+            }
+        }
+        Utils::source_failures() = failures_before + 1;
+        return json();
     }
 
     // Bản ghi TXT đầu tiên, tách theo dấu '|' (định dạng của Team Cymru)

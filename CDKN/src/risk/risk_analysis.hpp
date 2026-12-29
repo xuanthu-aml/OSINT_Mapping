@@ -65,10 +65,19 @@ inline void EasmGraphEngine::analyze_graph_risks() {
     std::map<std::string, std::vector<std::string>> node_reasons;
 
     std::set<std::string> cdn_services;
+    std::set<std::string> critical_port_ips;
     for (const auto& edge : kg.edges) {
-        if (edge.relation == RelationType::RUNS_SERVICE &&
-            kg.nodes.count(edge.from) && kg.nodes.at(edge.from).provider_type == "CDN_WAF") {
+        if (edge.relation != RelationType::RUNS_SERVICE || !kg.nodes.count(edge.from) || !kg.nodes.count(edge.to)) {
+            continue;
+        }
+        if (kg.nodes.at(edge.from).provider_type == "CDN_WAF") {
             cdn_services.insert(edge.to);
+        }
+        const auto& svc_node = kg.nodes.at(edge.to);
+        int port = svc_node.extra_props.count("port") ? std::stoi(svc_node.extra_props.at("port")) : 0;
+        std::string svc = svc_node.extra_props.count("service") ? svc_node.extra_props.at("service") : "";
+        if (sensitive_port_weight(port, svc) >= 50) {
+            critical_port_ips.insert(edge.from);
         }
     }
 
@@ -147,11 +156,15 @@ inline void EasmGraphEngine::analyze_graph_risks() {
         int worst = 0;
         std::string worst_ip;
         bool direct = false;
+        bool direct_critical_port = false;
         for (const auto& edge : kg.edges) {
             if (edge.from != id || edge.relation != RelationType::RESOLVES_TO) continue;
             if (base_scores[edge.to] > worst) { worst = base_scores[edge.to]; worst_ip = edge.to; }
             const std::string prov = kg.nodes.at(edge.to).provider_type;
-            if (prov != "CDN_WAF") direct = true;
+            if (prov != "CDN_WAF") {
+                direct = true;
+                if (critical_port_ips.count(edge.to)) direct_critical_port = true;
+            }
         }
         if (worst > 0) {
             base_scores[id] += static_cast<int>(std::round(worst * 0.6));
@@ -160,6 +173,11 @@ inline void EasmGraphEngine::analyze_graph_risks() {
         if (env_or_admin && direct) {
             base_scores[id] += 10;
             node_reasons[id].push_back("Sensitive/dev hostname not masked behind CDN/WAF");
+        }
+        // đặt mức sàn HIGH (50) nếu tài sản trỏ trực tiếp tới IP lộ RDP/CSDL/dịch vụ nghiêm trọng
+        if (direct_critical_port && base_scores[id] < 50) {
+            base_scores[id] = 50;
+            node_reasons[id].push_back("Direct exposure to IP running critical admin/DB service (HIGH floor)");
         }
 
         // trừ nhiễu wildcard sau khi đã cộng đủ điểm
