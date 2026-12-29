@@ -168,7 +168,7 @@ static const char* PANEL = R"PANEL(
       <option value="fast">Nhanh: DNS, cổng (khi crt.sh/Wayback lỗi)</option>
     </select>
     <button id="runBtn">▶ Chạy</button>
-    <div class="two"><button id="viewBtn">Xem giao diện</button><button id="reportBtn">Báo cáo HTML ↗</button></div>
+    <div class="two"><button id="viewBtn">Xem giao diện</button><button id="reportBtn">Báo cáo JSON ↗</button></div>
     <div id="runState"></div>`;
   document.querySelector('#side-panel h2').after(box);
   const $ = id => box.querySelector('#' + id);
@@ -295,8 +295,8 @@ static void handle(int fd, int port) {
 
     if (method == "GET" && path == "/") return reply(fd, "200 OK", "text/html", dashboard(key));
     if (method == "GET" && path == "/report" && !key.empty()) {
-        const fs::path file = ROOT / "ketqua" / key / "easm_report.html";
-        if (fs::exists(file)) return reply(fd, "200 OK", "text/html", read_file(file));
+        const fs::path file = ROOT / "ketqua" / key / "easm_knowledge_graph.json";
+        if (fs::exists(file)) return reply(fd, "200 OK", "application/json", read_file(file));
     }
     if (method == "GET" && path == "/status") {
         std::string log = run_key.empty() ? "" : read_file(ROOT / "ketqua" / run_key / "log.txt");
