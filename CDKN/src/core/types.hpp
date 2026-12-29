@@ -98,6 +98,7 @@ struct PassiveDNSRecord {
     std::string source;
     double confidence = 0.8;
     bool dangling_hint = false;
+    bool verified_alive = false;
 };
 
 struct PassiveServiceInfo {
@@ -133,6 +134,7 @@ struct PassiveTargetInput {
     std::map<std::string, std::string> ip_to_asn;
     std::map<std::string, std::string> ip_to_cidr;
     std::map<std::string, std::string> ip_to_provider_type;
+    std::map<std::string, std::vector<std::string>> ip_to_vulns;
     std::vector<PassiveServiceInfo> passive_services;
     std::vector<PassiveCertInfo> certificates;
     std::vector<PassiveEmail> emails;

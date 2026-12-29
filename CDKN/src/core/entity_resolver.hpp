@@ -38,10 +38,29 @@ public:
         return "";
     }
 
+    static std::string takeover_fingerprint(const std::string& provider) {
+        if (provider == "github.io") return "There isn't a GitHub Pages site here";
+        if (provider == "s3.amazonaws.com" || provider == "s3-website") return "NoSuchBucket";
+        if (provider == "herokuapp.com") return "No such app";
+        if (provider == "azurewebsites.net") return "404 Web Site not found";
+        if (provider == "pantheonsite.io") return "404 error unknown site";
+        if (provider == "surge.sh") return "project not found";
+        if (provider == "bitbucket.io") return "Repository not found";
+        if (provider == "myshopify.com") return "Sorry, this shop is currently unavailable";
+        if (provider == "ghost.io") return "The thing you were looking for is no longer here";
+        if (provider == "zendesk.com") return "Help Center Closed";
+        return "";
+    }
+
     static bool detect_dangling_cname(const std::string& cname_target,
                                        bool has_resolved_a_record,
                                        bool explicit_dangling_hint,
-                                       double& out_confidence) {
+                                       double& out_confidence,
+                                       bool verified_alive = false) {
+        if (verified_alive && !explicit_dangling_hint) {
+            out_confidence = 0.0;
+            return false;
+        }
         bool matched_provider = !external_cname_provider(cname_target).empty();
 
         if (!matched_provider && !explicit_dangling_hint) {

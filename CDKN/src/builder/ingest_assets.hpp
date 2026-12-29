@@ -12,6 +12,7 @@ inline void EasmGraphEngine::ingest_targets(const std::vector<PassiveTargetInput
             t.discovered_subdomains.insert(t.discovered_subdomains.end(), found.begin(), found.end());
         }
         if (opt.dns) PassiveOsintHarvester::enrich_dns(t);
+        if (opt.verify_takeover) PassiveOsintHarvester::verify_takeover_candidates(t);
         if (opt.ports) PassiveOsintHarvester::enrich_internetdb(t);
     }
 
@@ -105,6 +106,7 @@ inline void EasmGraphEngine::ingest_targets(const std::vector<PassiveTargetInput
             }
 
             bool dangling = false;
+            bool takeover_unverified = false;
             double dangling_conf = 0.0;
             std::string dangling_target;
             for (const auto& rec : fqdn_to_records[sub]) {
@@ -122,16 +124,18 @@ inline void EasmGraphEngine::ingest_targets(const std::vector<PassiveTargetInput
 
                 if (rec.record_type == "CNAME") {
                     std::string cname_dst = Utils::to_lower_trim(rec.value);
-                    // đích CNAME có IP cũng coi là đang phân giải
+                    // đích CNAME có IP (A hoặc AAAA) cũng coi là đang phân giải
                     bool has_a = !fqdn_to_ips[sub].empty() ||
                                  fqdn_to_ips.count(cname_dst) > 0;
                     double c = 0.0;
-                    if (EntityResolver::detect_dangling_cname(rec.value, has_a, rec.dangling_hint, c)) {
+                    if (EntityResolver::detect_dangling_cname(rec.value, has_a, rec.dangling_hint, c, rec.verified_alive)) {
                         dangling = true;
                         dangling_conf = std::max(dangling_conf, c);
                         dangling_target = rec.value;
                         rnode.is_dangling_cname = true;
                         rnode.confidence = c;
+                    } else if (has_a && !rec.verified_alive && !EntityResolver::external_cname_provider(cname_dst).empty()) {
+                        takeover_unverified = true;
                     }
                     // Biểu diễn quan hệ phụ thuộc (DEPENDS_ON) tới host nội bộ hoặc nhà cung cấp cloud bên thứ 3
                     if (cname_dst != sub && all_subs.count(cname_dst)) {
@@ -162,14 +166,18 @@ inline void EasmGraphEngine::ingest_targets(const std::vector<PassiveTargetInput
                 sub_node.is_dangling_cname = true;
                 sub_node.confidence = dangling_conf;  // độ tin cậy của cảnh báo CNAME treo
                 sub_node.extra_props["dangling_cname_target"] = dangling_target;
+            } else if (takeover_unverified) {
+                sub_node.extra_props["takeover_check"] = "unverified_external_cname (use --verify-takeover)";
             }
 
             if (is_apex) {
+                auto& apex = kg.nodes.at(apex_id);
                 if (dangling) {
-                    auto& apex = kg.nodes.at(apex_id);
                     apex.is_dangling_cname = true;
                     apex.confidence = dangling_conf;
                     apex.extra_props["dangling_cname_target"] = dangling_target;
+                } else if (takeover_unverified) {
+                    apex.extra_props["takeover_check"] = "unverified_external_cname (use --verify-takeover)";
                 }
                 continue;
             }
@@ -201,6 +209,16 @@ inline void EasmGraphEngine::ingest_targets(const std::vector<PassiveTargetInput
                 ip_node.extra_props["shared_fqdn_count"] = std::to_string(shared_count);
                 if (t.ip_to_cidr.count(ip)) {
                     ip_node.extra_props["cidr"] = t.ip_to_cidr.at(ip);
+                }
+                if (t.ip_to_vulns.count(ip) && !t.ip_to_vulns.at(ip).empty()) {
+                    const auto& vulns = t.ip_to_vulns.at(ip);
+                    std::string joined;
+                    for (size_t i = 0; i < vulns.size(); ++i) {
+                        if (i > 0) joined += ", ";
+                        joined += vulns[i];
+                    }
+                    ip_node.extra_props["vulns"] = joined;
+                    ip_node.extra_props["vuln_count"] = std::to_string(vulns.size());
                 }
                 kg.upsert_node(ip_node);
                 kg.upsert_edge(host_node_id, ip_id, RelationType::RESOLVES_TO, "passive_dns", ts, 0.9);
@@ -242,6 +260,16 @@ inline void EasmGraphEngine::ingest_targets(const std::vector<PassiveTargetInput
                 ip_node.first_seen = ts;
                 ip_node.last_seen = ts;
                 ip_node.source = sv.source;
+                if (t.ip_to_vulns.count(sv.ip) && !t.ip_to_vulns.at(sv.ip).empty()) {
+                    const auto& vulns = t.ip_to_vulns.at(sv.ip);
+                    std::string joined;
+                    for (size_t i = 0; i < vulns.size(); ++i) {
+                        if (i > 0) joined += ", ";
+                        joined += vulns[i];
+                    }
+                    ip_node.extra_props["vulns"] = joined;
+                    ip_node.extra_props["vuln_count"] = std::to_string(vulns.size());
+                }
                 kg.upsert_node(ip_node);
             }
             std::string svc_id = "svc:" + sv.ip + ":" + std::to_string(sv.port) + "/" + sv.protocol;

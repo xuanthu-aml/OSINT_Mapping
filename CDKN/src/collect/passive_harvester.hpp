@@ -39,6 +39,7 @@ private:
         if (rc == CURLE_OK && status == 404 && allow_404) {
             resp.clear();
         } else if (rc != CURLE_OK || status != 200) {
+            ++Utils::source_failures();
             std::cerr << "[WARN] " << source << ": HTTP " << status << " (" << curl_easy_strerror(rc) << ")\n";
             resp.clear();
         }
@@ -71,10 +72,15 @@ private:
         }
     }
 
+    static bool has_answers(const json& r) {
+        return r.is_object() && r.contains("Answer") && r["Answer"].is_array() && !r["Answer"].empty();
+    }
+
     // DNS-over-HTTPS qua resolver công cộng; trả null nếu lỗi
     static json doh(const std::string& name, const char* type) {
         std::string body = passive_http_get("https://dns.google/resolve?name=" + name + "&type=" + type, "DNS");
-        json r = body.empty() ? json() : json::parse(body, nullptr, false);
+        if (body.empty()) return json();  // passive_http_get đã tăng source_failures()
+        json r = json::parse(body, nullptr, false);
         int status = r.is_object() ? r.value("Status", -1) : -1;
         if (status != 0 && status != 3) { ++Utils::source_failures(); return json(); }  // 3 = NXDOMAIN
         return r;
@@ -84,7 +90,7 @@ private:
     static std::vector<std::string> cymru(const std::string& name) {
         std::vector<std::string> out;
         json r = doh(name, "TXT");
-        if (!r.is_object() || !r.contains("Answer")) return out;
+        if (!has_answers(r) || !r["Answer"][0].is_object()) return out;
         std::string txt = r["Answer"][0].value("data", "");
         txt.erase(std::remove(txt.begin(), txt.end(), '"'), txt.end());
         std::stringstream ss(txt);
@@ -94,15 +100,15 @@ private:
     }
 
 public:
-    // Tra CNAME/A cho các tên đã biết, tự phát hiện wildcard DNS, rồi tra ASN và dải mạng cho từng IPv4
+    // Tra CNAME/A/AAAA cho các tên đã biết, tự phát hiện wildcard DNS, rồi tra ASN và dải mạng cho từng IPv4
     static void enrich_dns(PassiveTargetInput& t) {
         // Thử 2 nhãn ngẫu nhiên không tồn tại qua DoH để phát hiện baseline Wildcard DNS
         auto probe_ips = [&](const std::string& probe) {
             std::set<std::string> res;
             json r = doh(probe, "A");
-            if (!r.is_object() || !r.contains("Answer")) return res;
+            if (!has_answers(r)) return res;
             for (const auto& a : r["Answer"]) {
-                if (a.value("type", 0) == 1) {
+                if (a.is_object() && a.value("type", 0) == 1) {
                     std::string ip = EntityResolver::normalize_ip(a.value("data", ""));
                     if (!ip.empty()) res.insert(ip);
                 }
@@ -122,36 +128,66 @@ public:
         std::set<std::string> names(t.discovered_subdomains.begin(), t.discovered_subdomains.end());
         for (const auto& r : t.dns_records) names.insert(r.fqdn);
         names.insert(t.apex_domain);
+
+        // Ưu tiên apex, www, inventory và host nhạy cảm trước khi cắt giới hạn 200 tên
+        std::vector<std::string> ordered;
+        std::set<std::string> added;
+        auto push_if = [&](const std::string& n) {
+            if (Utils::in_scope(n, t.apex_domain) && names.count(n) && added.insert(n).second)
+                ordered.push_back(n);
+        };
+        push_if(t.apex_domain);
+        push_if("www." + t.apex_domain);
+        for (const auto& inv : t.inventory) push_if(inv);
+        for (const auto& n : names)
+            if (Utils::sensitive_host(n, t.apex_domain)) push_if(n);
+        for (const auto& n : names) push_if(n);
+
         const size_t limit = 200;
-        if (names.size() > limit) std::cerr << "[WARN] DNS: chỉ tra " << limit << "/" << names.size() << " tên\n";
+        if (ordered.size() > limit) std::cerr << "[WARN] DNS: chỉ tra " << limit << "/" << ordered.size() << " tên\n";
 
         std::set<std::string> ips;
         size_t done = 0;
-        for (const auto& name : names) {
-            if (!Utils::in_scope(name, t.apex_domain)) continue;
+        for (const auto& name : ordered) {
             if (done++ >= limit) break;
-            json r = doh(name, "A");
-            if (!r.is_object() || !r.contains("Answer")) continue;
-            const bool nxdomain = r.value("Status", 0) == 3;
-            std::string first_cname, last_cname;
-            for (const auto& a : r["Answer"]) {
-                int type = a.value("type", 0);
-                std::string owner = Utils::to_lower_trim(a.value("name", ""));
-                std::string value = Utils::to_lower_trim(a.value("data", ""));
-                if (type == 5) {
-                    if (owner == name) {
-                        first_cname = value;
-                        t.dns_records.push_back({name, "CNAME", value, "online_dns", 0.9, nxdomain});
+            bool has_a = false;
+            std::set<std::string> seen_cnames;
+            auto consume_answer = [&](const json& r) {
+                if (!has_answers(r)) return;
+                const bool nxdomain = r.value("Status", 0) == 3;
+                std::string first_cname, last_cname;
+                for (const auto& a : r["Answer"]) {
+                    if (!a.is_object()) continue;
+                    int type = a.value("type", 0);
+                    std::string owner = Utils::to_lower_trim(a.value("name", ""));
+                    std::string value = Utils::to_lower_trim(a.value("data", ""));
+                    if (type == 5) {
+                        if (owner == name) {
+                            first_cname = value;
+                            if (seen_cnames.insert(value).second)
+                                t.dns_records.push_back({name, "CNAME", value, "online_dns", 0.9, nxdomain});
+                        }
+                        last_cname = value;
+                    } else if (type == 1 && !EntityResolver::normalize_ip(value).empty()) {
+                        t.dns_records.push_back({name, "A", value, "online_dns", 0.9, false});
+                        ips.insert(value);
+                        has_a = true;
+                    } else if (type == 28 && !EntityResolver::normalize_ip(value).empty()) {
+                        t.dns_records.push_back({name, "AAAA", value, "online_dns", 0.9, false});
                     }
-                    last_cname = value;
-                } else if (type == 1 && !EntityResolver::normalize_ip(value).empty()) {
-                    t.dns_records.push_back({name, "A", value, "online_dns", 0.9, false});
-                    ips.insert(value);
                 }
-            }
-            // Ghi nhận đích cuối nếu có chuỗi CNAME nhiều bước
-            if (!last_cname.empty() && last_cname != first_cname) {
-                t.dns_records.push_back({name, "CNAME", last_cname, "online_dns", 0.85, nxdomain});
+                // Ghi nhận đích cuối nếu có chuỗi CNAME nhiều bước
+                if (!last_cname.empty() && last_cname != first_cname && seen_cnames.insert(last_cname).second) {
+                    t.dns_records.push_back({name, "CNAME", last_cname, "online_dns", 0.85, nxdomain});
+                }
+            };
+
+            json ra = doh(name, "A");
+            consume_answer(ra);
+            // Tra thêm AAAA khi không có bản ghi A để không báo nhầm host chỉ có IPv6 là CNAME treo
+            if (!has_a) {
+                json raaaa = doh(name, "AAAA");
+                consume_answer(raaaa);
             }
         }
 
@@ -163,9 +199,47 @@ public:
             auto origin = cymru(reversed + "origin.asn.cymru.com");
             if (origin.size() < 2 || origin[0].empty()) continue;
             std::string asn = origin[0].substr(0, origin[0].find(' '));
+            bool all_digits = !asn.empty() && std::all_of(asn.begin(), asn.end(),
+                                [](unsigned char c) { return std::isdigit(c) != 0; });
+            if (!all_digits) continue;
             auto info = cymru("AS" + asn + ".asn.cymru.com");
             t.ip_to_asn[ip] = "AS" + asn + (info.size() >= 5 ? " " + info[4] : "");
             t.ip_to_cidr[ip] = origin[1];
+        }
+    }
+
+    // Kiểm tra chủ động dấu hiệu subdomain takeover qua HTTP (chỉ chạy khi người dùng bật --verify-takeover)
+    static void verify_takeover_candidates(PassiveTargetInput& t) {
+        std::set<std::string> checked;
+        for (auto& rec : t.dns_records) {
+            if (rec.record_type != "CNAME" || !Utils::in_scope(rec.fqdn, t.apex_domain)) continue;
+            std::string provider = EntityResolver::external_cname_provider(rec.value);
+            std::string fp = EntityResolver::takeover_fingerprint(provider);
+            if (fp.empty() || !checked.insert(rec.fqdn + "|" + rec.value).second) continue;
+
+            std::string body;
+            long status = 0;
+            CURL* curl = curl_easy_init();
+            if (!curl) continue;
+            std::string url = "http://" + rec.fqdn + "/";
+            curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, "EASM-KG-Verify/1.0");
+            CURLcode rc = curl_easy_perform(curl);
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+            curl_easy_cleanup(curl);
+
+            if (rc == CURLE_OK && status > 0) {
+                if (body.find(fp) != std::string::npos) {
+                    rec.dangling_hint = true;
+                } else {
+                    rec.verified_alive = true;
+                }
+            }
         }
     }
 
@@ -187,23 +261,25 @@ public:
             std::string body = passive_http_get("https://internetdb.shodan.io/" + ip, "InternetDB", true);
             if (body.empty()) continue;
             json r = json::parse(body, nullptr, false);
-            if (!r.is_object() || !r.contains("ports") || !r["ports"].is_array()) continue;
-            std::string banner;
-            if (r.contains("vulns") && r["vulns"].is_array() && !r["vulns"].empty()) {
-                banner = "CVEs: ";
-                size_t n = 0;
+            if (!r.is_object()) {
+                ++Utils::source_failures();
+                std::cerr << "[WARN] InternetDB: JSON không hợp lệ cho " << ip << "\n";
+                continue;
+            }
+            if (r.contains("vulns") && r["vulns"].is_array()) {
+                std::set<std::string> seen(t.ip_to_vulns[ip].begin(), t.ip_to_vulns[ip].end());
                 for (const auto& v : r["vulns"]) {
                     if (!v.is_string()) continue;
-                    if (n > 0) banner += ", ";
-                    banner += v.get<std::string>();
-                    if (++n >= 5) break;
+                    std::string cve = v.get<std::string>();
+                    if (!cve.empty() && seen.insert(cve).second) t.ip_to_vulns[ip].push_back(cve);
                 }
             }
+            if (!r.contains("ports") || !r["ports"].is_array()) continue;
             for (const auto& p : r["ports"]) {
                 if (!p.is_number_integer()) continue;
                 int port = p.get<int>();
-                if (port <= 0) continue;
-                t.passive_services.push_back({ip, port, "tcp", guess_service_name(port), banner, "shodan_internetdb"});
+                if (port <= 0 || port > 65535) continue;
+                t.passive_services.push_back({ip, port, "tcp", guess_service_name(port), "", "shodan_internetdb"});
             }
         }
     }
@@ -213,9 +289,14 @@ public:
         std::set<std::string> found;
         std::map<std::string, PassiveCertInfo> latest_certs;  // giữ 1 cert mới nhất/host để tránh rác đồ thị
         std::string url = "https://crt.sh/?q=%25." + apex_domain + "&output=json";
+        const int failures_before = Utils::source_failures();
         std::string body = passive_http_get(url);
         if (body.empty()) body = passive_http_get(url);  // thử lại một lần
-        if (body.empty()) { ++Utils::source_failures(); return {}; }
+        if (body.empty()) {
+            Utils::source_failures() = failures_before + 1;
+            return {};
+        }
+        Utils::source_failures() = failures_before;
 
         try {
             json arr = json::parse(body);
@@ -317,6 +398,16 @@ public:
                 for (auto& [k, v] : t["ip_to_provider_type"].items()) {
                     std::string ip = EntityResolver::normalize_ip(k);
                     if (!ip.empty() && v.is_string()) item.ip_to_provider_type[ip] = v.get<std::string>();
+                }
+            }
+            if (t.contains("ip_to_vulns") && t["ip_to_vulns"].is_object()) {
+                for (auto& [k, v] : t["ip_to_vulns"].items()) {
+                    std::string ip = EntityResolver::normalize_ip(k);
+                    if (ip.empty() || !v.is_array()) continue;
+                    for (const auto& c : v) {
+                        if (c.is_string() && !c.get<std::string>().empty())
+                            item.ip_to_vulns[ip].push_back(c.get<std::string>());
+                    }
                 }
             }
             if (t.contains("passive_services") && t["passive_services"].is_array()) {

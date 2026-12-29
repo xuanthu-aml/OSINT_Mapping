@@ -21,15 +21,29 @@ public:
         } else {
             GraphNode& existing = it->second;
             existing.last_seen = node.last_seen;
-            if (!node.source.empty() && existing.source.find(node.source) == std::string::npos) {
-                existing.source += "," + node.source;
+            if (!node.source.empty()) {
+                bool has_src = false;
+                std::stringstream ss(existing.source);
+                std::string tok;
+                while (std::getline(ss, tok, ',')) {
+                    if (tok == node.source) { has_src = true; break; }
+                }
+                if (!has_src) {
+                    existing.source += (existing.source.empty() ? "" : ",") + node.source;
+                }
             }
             existing.is_wildcard = existing.is_wildcard || node.is_wildcard;
             existing.is_dangling_cname = existing.is_dangling_cname || node.is_dangling_cname;
-            if (node.provider_type != "NONE") {
+            if (node.provider_type != "NONE" &&
+                (node.provider_type != "UNKNOWN" || existing.provider_type == "NONE")) {
                 existing.provider_type = node.provider_type;
             }
             existing.confidence = std::max(existing.confidence, node.confidence);
+            for (const auto& r : node.reasons) {
+                if (std::find(existing.reasons.begin(), existing.reasons.end(), r) == existing.reasons.end()) {
+                    existing.reasons.push_back(r);
+                }
+            }
             for (const auto& [k, v] : node.extra_props) {
                 existing.extra_props[k] = v;
             }

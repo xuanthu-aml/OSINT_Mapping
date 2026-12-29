@@ -62,17 +62,19 @@ int main(int argc, char* argv[]) {
         else if (arg == "--online-code") opt.code = true;
         else if (arg == "--online-dns") opt.dns = true;
         else if (arg == "--online-ports") opt.ports = true;
+        else if (arg == "--verify-takeover") opt.verify_takeover = true;
         else if (arg == "--show-emails") opt.show_emails = true;
         else if (arg == "--help" || arg == "-h") {
             std::cout << "Cách dùng: ./easm [--input file.json] [--prev-snapshot file] [--snapshot file]\n"
-                      << "  --online-ct     Thu thập subdomain & TLS cert từ crt.sh\n"
-                      << "  --online-dns    Phân giải DNS (DoH), tự phát hiện wildcard DNS và tra ASN\n"
-                      << "  --online-ports  Tra cổng/dịch vụ thụ động qua Shodan InternetDB (không cần API key)\n"
-                      << "  --online-docs   Thu thập tài liệu công khai từ Wayback Machine\n"
-                      << "  --online-emails Thu thập email qua Hunter (cần HUNTER_API_KEY)\n"
-                      << "  --online-leaks  Tra rò rỉ qua HIBP (cần HIBP_API_KEY)\n"
-                      << "  --online-code   Tìm mã công khai qua GitHub (cần GITHUB_TOKEN)\n"
-                      << "  --show-emails   Hiển thị đầy đủ địa chỉ email thay vì che\n";
+                      << "  --online-ct       Thu thập subdomain & TLS cert từ crt.sh\n"
+                      << "  --online-dns      Phân giải DNS (DoH A/AAAA), phát hiện wildcard DNS và tra ASN\n"
+                      << "  --online-ports    Tra cổng/dịch vụ & CVE thụ động qua Shodan InternetDB (không cần API key)\n"
+                      << "  --verify-takeover Kiểm tra chủ động dấu hiệu subdomain takeover qua HTTP (chỉ bật khi được phép)\n"
+                      << "  --online-docs     Thu thập tài liệu công khai từ Wayback Machine\n"
+                      << "  --online-emails   Thu thập email qua Hunter (cần HUNTER_API_KEY)\n"
+                      << "  --online-leaks    Tra rò rỉ qua HIBP (cần HIBP_API_KEY)\n"
+                      << "  --online-code     Tìm mã công khai qua GitHub (cần GITHUB_TOKEN)\n"
+                      << "  --show-emails     Hiển thị đầy đủ địa chỉ email thay vì che\n";
             return 0;
         }
         else {
@@ -89,20 +91,33 @@ int main(int argc, char* argv[]) {
         engine.ingest_targets(targets, opt);
         engine.analyze_graph_risks();
 
+        // So sánh và giữ first_seen từ snapshot mốc trước khi ghi đè file snapshot hiện tại
+        const std::string baseline = explicit_prev ? prev_snapshot : curr_snapshot;
+        SnapshotManager::preserve_first_seen(baseline, engine.graph());
+        const json graph_json = engine.graph().to_json();
+        json diff = SnapshotManager::compute_diff_from_graph(baseline, graph_json);
+
         std::ofstream kg_json("easm_knowledge_graph.json");
-        kg_json << engine.graph().to_json().dump(2);
+        kg_json << graph_json.dump(2);
         engine.graph().export_cypher("easm_knowledge_graph.cypher");
 
-        // Không chỉ định --prev-snapshot: so với kết quả của lần chạy trước
-        if (!explicit_prev && std::filesystem::exists(curr_snapshot)) {
-            std::filesystem::copy_file(curr_snapshot, prev_snapshot,
-                                       std::filesystem::copy_options::overwrite_existing);
-        }
-        SnapshotManager::save_snapshot(curr_snapshot, engine.graph());
-        json diff = SnapshotManager::compute_diff(prev_snapshot, curr_snapshot);
-        if (Utils::source_failures() > 0) {
-            diff["note"] = "Một số nguồn online bị lỗi: kết quả chưa đầy đủ, thay đổi có thể không chính xác.";
+        const bool incomplete = Utils::source_failures() > 0;
+        if (incomplete) {
+            diff["note"] = "Một số nguồn online bị lỗi: kết quả chưa đầy đủ, giữ nguyên snapshot mốc trước (nếu có).";
             std::cerr << "[WARN] " << diff["note"].get<std::string>() << "\n";
+            if (!std::filesystem::exists(curr_snapshot) || SnapshotManager::is_incomplete_snapshot(curr_snapshot)) {
+                SnapshotManager::save_snapshot(curr_snapshot, engine.graph(), true);
+            }
+        } else {
+            if (!explicit_prev && std::filesystem::exists(curr_snapshot)) {
+                std::error_code ec;
+                if (!std::filesystem::exists(prev_snapshot) ||
+                    !std::filesystem::equivalent(curr_snapshot, prev_snapshot, ec)) {
+                    std::filesystem::copy_file(curr_snapshot, prev_snapshot,
+                                               std::filesystem::copy_options::overwrite_existing);
+                }
+            }
+            SnapshotManager::save_snapshot(curr_snapshot, engine.graph(), false);
         }
         std::ofstream diff_out("snapshot_diff.json");
         diff_out << diff.dump(2);

@@ -5,14 +5,17 @@
 
 inline int EasmGraphEngine::sensitive_port_weight(int port, const std::string& service_name) {
     std::string s = Utils::to_lower_trim(service_name);
-    if (port == 22 || port == 23 || port == 3389 || port == 445 ||
-        port == 3306 || port == 5432 || port == 27017 || port == 6379 || port == 9200) {
-        return 22;
+    if (port == 23 || port == 3389 || port == 445 ||
+        port == 3306 || port == 5432 || port == 27017 || port == 6379 || port == 9200 ||
+        s.find("rdp") != std::string::npos) {
+        return 55;
     }
-    if (port == 8080 || port == 8443 || s.find("jenkins") != std::string::npos ||
-        s.find("admin") != std::string::npos || s.find("rdp") != std::string::npos ||
-        s.find("ssh") != std::string::npos) {
-        return 16;
+    if (port == 22 || s.find("ssh") != std::string::npos ||
+        s.find("jenkins") != std::string::npos || s.find("admin") != std::string::npos) {
+        return 35;
+    }
+    if (port == 8080 || port == 8443) {
+        return 25;
     }
     return 5;
 }
@@ -61,12 +64,24 @@ inline void EasmGraphEngine::analyze_graph_risks() {
     std::map<std::string, int> base_scores;
     std::map<std::string, std::vector<std::string>> node_reasons;
 
+    std::set<std::string> cdn_services;
+    for (const auto& edge : kg.edges) {
+        if (edge.relation == RelationType::RUNS_SERVICE &&
+            kg.nodes.count(edge.from) && kg.nodes.at(edge.from).provider_type == "CDN_WAF") {
+            cdn_services.insert(edge.to);
+        }
+    }
+
     for (const auto& [id, node] : kg.nodes) {
         if (node.type == EntityType::PortService) {
             int port = node.extra_props.count("port") ? std::stoi(node.extra_props.at("port")) : 0;
             std::string svc = node.extra_props.count("service") ? node.extra_props.at("service") : "";
+            // chỉ miễn trừ cổng 8080/8443 trên biên CDN, vẫn chấm điểm cổng quản trị/CSDL
+            if ((port == 8080 || port == 8443) && cdn_services.count(id)) {
+                continue;
+            }
             int w = sensitive_port_weight(port, svc);
-            if (w >= 16) {
+            if (w >= 25) {
                 base_scores[id] += w;
                 node_reasons[id].push_back("Exposed sensitive/management service (" + node.label + ")");
             }
@@ -80,14 +95,22 @@ inline void EasmGraphEngine::analyze_graph_risks() {
                 base_scores[id] += 18;
                 node_reasons[id].push_back("Co-located on shared hosting with " + std::to_string(shared) + " hostnames");
             }
+            if (node.extra_props.count("vuln_count")) {
+                int vcount = std::stoi(node.extra_props.at("vuln_count"));
+                if (vcount > 0) {
+                    base_scores[id] += std::min(25 + 5 * (vcount - 1), 45);
+                    std::string vulns = node.extra_props.count("vulns") ? node.extra_props.at("vulns") : "";
+                    if (vulns.size() > 100) vulns = vulns.substr(0, 100) + "...";
+                    node_reasons[id].push_back("Passive CVE exposure (" + std::to_string(vcount) + " CVEs: " + vulns +
+                                               "; passive OSINT, needs verification)");
+                }
+            }
         }
     }
 
     for (const auto& edge : kg.edges) {
-        // cổng 8080/8443 trên biên CDN là bình thường, không tính
-        if (edge.relation == RelationType::RUNS_SERVICE && base_scores[edge.to] > 0 &&
-            kg.nodes.at(edge.from).provider_type != "CDN_WAF") {
-            int propagated = static_cast<int>(std::round(base_scores[edge.to] * 0.6));
+        if (edge.relation == RelationType::RUNS_SERVICE && base_scores[edge.to] > 0) {
+            int propagated = static_cast<int>(std::round(base_scores[edge.to] * 0.65));
             base_scores[edge.from] += propagated;
             node_reasons[edge.from].push_back("Inherits service exposure from " + edge.to);
         }
@@ -128,10 +151,10 @@ inline void EasmGraphEngine::analyze_graph_risks() {
             if (edge.from != id || edge.relation != RelationType::RESOLVES_TO) continue;
             if (base_scores[edge.to] > worst) { worst = base_scores[edge.to]; worst_ip = edge.to; }
             const std::string prov = kg.nodes.at(edge.to).provider_type;
-            if (prov != "CDN_WAF" && prov != "UNKNOWN") direct = true;
+            if (prov != "CDN_WAF") direct = true;
         }
         if (worst > 0) {
-            base_scores[id] += static_cast<int>(std::round(worst * 0.45));
+            base_scores[id] += static_cast<int>(std::round(worst * 0.6));
             node_reasons[id].push_back("Transitive risk from resolved IP " + worst_ip);
         }
         if (env_or_admin && direct) {

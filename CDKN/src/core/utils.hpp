@@ -1,6 +1,12 @@
 // Hàm tiện ích: chuỗi, tên miền, URL, chấm điểm tài liệu
 #pragma once
 
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
 #include "core/types.hpp"
 
 class Utils {
@@ -42,29 +48,47 @@ public:
         return std::regex_search(name, ext);
     }
 
-    // Chuẩn hóa URL: bỏ scheme, cổng mặc định, query (có thể chứa token); giữ tên tệp nằm trong query
+    // Chuẩn hóa URL: bỏ scheme, cổng mặc định, fragment và query (có thể chứa token); giữ tên tệp nằm trong query
     static std::pair<std::string, std::string> normalize_document(const std::string& url) {
-        std::string path = url.substr(0, url.find_first_of("?#"));
+        std::string no_frag = url.substr(0, url.find('#'));
+        auto q = no_frag.find('?');
+        std::string path = no_frag.substr(0, q);
+        std::string query = (q == std::string::npos) ? "" : no_frag.substr(q + 1);
+
         auto scheme = path.find("://");
         if (scheme != std::string::npos) path = path.substr(scheme + 3);
         auto slash = path.find('/');
         std::string host = to_lower_trim(path.substr(0, slash));
-        host = host.substr(0, host.find(':'));
-        path = host + (slash == std::string::npos ? "" : path.substr(slash));
-        std::string name = path.substr(path.find_last_of('/') + 1);
-        auto q = url.find('?');
-        if (!is_document_name(name) && q != std::string::npos) {
-            std::stringstream ss(url.substr(q + 1));
+        if (!host.empty() && host.front() == '[') {
+            auto rb = host.find(']');
+            if (rb != std::string::npos) host = host.substr(0, rb + 1);
+        } else {
+            host = host.substr(0, host.find(':'));
+        }
+        std::string rest = (slash == std::string::npos) ? "" : path.substr(slash);
+        while (rest.size() > 1 && rest.back() == '/') rest.pop_back();
+        path = host + rest;
+
+        std::string name;
+        auto last_slash = rest.find_last_of('/');
+        if (last_slash != std::string::npos && last_slash + 1 < rest.size()) {
+            name = rest.substr(last_slash + 1);
+        }
+        if (!is_document_name(name) && !query.empty()) {
+            std::stringstream ss(query);
             std::string part;
             while (std::getline(ss, part, '&')) {
-                std::string value = part.substr(part.find('=') + 1);
+                auto eq = part.find('=');
+                std::string value = (eq == std::string::npos) ? part : part.substr(eq + 1);
                 if (is_document_name(value)) {
-                    name = value.substr(value.find_last_of('/') + 1);
+                    auto vs = value.find_last_of('/');
+                    name = (vs == std::string::npos) ? value : value.substr(vs + 1);
                     path += "#" + name;
                     break;
                 }
             }
         }
+        if (name.empty()) name = path;
         return {path, name};
     }
 
@@ -128,10 +152,10 @@ public:
     }
 
     static bool is_valid_ip_literal(const std::string& ip) {
-        static const std::regex ipv4(
-            R"(^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$)");
-        if (std::regex_match(ip, ipv4)) return true;
-        return (ip.find(':') != std::string::npos && ip.size() >= 2 && ip.size() <= 45);
+        in_addr v4{};
+        in6_addr v6{};
+        return inet_pton(AF_INET, ip.c_str(), &v4) == 1 ||
+               inet_pton(AF_INET6, ip.c_str(), &v6) == 1;
     }
 
     static std::string risk_level_from_score(int score) {

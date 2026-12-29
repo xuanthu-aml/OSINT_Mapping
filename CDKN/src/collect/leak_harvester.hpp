@@ -19,6 +19,7 @@ struct OnlineOptions {
     bool code = false;
     bool dns = false;
     bool ports = false;
+    bool verify_takeover = false;  // kiểm tra chủ động dấu hiệu takeover (chỉ bật khi được phép)
     bool show_emails = false;  // mặc định che email trong kết quả
 };
 
@@ -94,7 +95,7 @@ public:
             json rows = json::parse(body);
             if (rows.size() > 500) std::cerr << "[WARN] Wayback: chạm giới hạn 500, danh sách chưa đầy đủ\n";
             for (size_t i = 1; i < rows.size(); ++i) out.push_back(rows[i].at(0).get<std::string>());  // dòng 0 là header
-        } catch (const std::exception& e) { std::cerr << "[WARN] Wayback: " << e.what() << "\n"; }
+        } catch (const std::exception& e) { ++Utils::source_failures(); std::cerr << "[WARN] Wayback: " << e.what() << "\n"; }
         return out;
     }
 
@@ -111,7 +112,7 @@ public:
             json result = json::parse(body);
             for (const auto& e : result.at("data").at("emails"))
                 out.push_back(e.at("value").get<std::string>());
-        } catch (const std::exception& e) { std::cerr << "[WARN] Hunter: " << e.what() << "\n"; }
+        } catch (const std::exception& e) { ++Utils::source_failures(); std::cerr << "[WARN] Hunter: " << e.what() << "\n"; }
         return out;
     }
 
@@ -129,7 +130,7 @@ public:
             json result = json::parse(body);
             for (auto& [alias, names] : result.items())
                 out[alias + "@" + domain] = names.get<std::vector<std::string>>();
-        } catch (const std::exception& e) { std::cerr << "[WARN] HIBP: " << e.what() << "\n"; }
+        } catch (const std::exception& e) { ++Utils::source_failures(); std::cerr << "[WARN] HIBP: " << e.what() << "\n"; }
         return out;
     }
 
@@ -148,7 +149,7 @@ public:
                 json result = json::parse(body);
                 for (const auto& it : result.at("items"))
                     out.emplace_back(it.at("html_url").get<std::string>(), kw);
-            } catch (const std::exception& e) { std::cerr << "[WARN] GitHub: " << e.what() << "\n"; }
+            } catch (const std::exception& e) { ++Utils::source_failures(); std::cerr << "[WARN] GitHub: " << e.what() << "\n"; }
         }
         return out;
     }

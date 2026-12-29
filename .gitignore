@@ -1,0 +1,21 @@
+# Secrets / API keys
+.env
+CDKN/.env
+
+# Build artifacts
+CDKN/easm
+CDKN/easm_ui
+CDKN/do_truy_van
+CDKN/tien_ich
+CDKN/danh_gia_lab
+CDKN/so_sanh
+CDKN/rut_gon
+*.o
+
+# Generated outputs & snapshots
+CDKN/ketqua/
+CDKN/data/target_chung.json
+easm_knowledge_graph.json
+easm_knowledge_graph.cypher
+easm_report*.html
+snapshot_*.json

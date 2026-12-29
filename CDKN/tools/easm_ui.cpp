@@ -270,6 +270,29 @@ static std::string param(const std::string& query, const std::string& name) {
     return "";
 }
 
+static std::string to_lower_trim(std::string s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    s = s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static std::map<std::string, std::string> parse_headers(const std::string& header_block) {
+    std::map<std::string, std::string> out;
+    std::istringstream ss(header_block);
+    std::string line;
+    std::getline(ss, line);  // bỏ dòng request line đầu tiên
+    while (std::getline(ss, line)) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = to_lower_trim(line.substr(0, colon));
+        std::string val = to_lower_trim(line.substr(colon + 1));
+        if (!key.empty()) out[key] = val;
+    }
+    return out;
+}
+
 static void handle(int fd, int port) {
     pollfd p{fd, POLLIN, 0};
     if (poll(&p, 1, 1000) <= 0) return;   // trình duyệt hay mở sẵn kết nối rồi không gửi gì
@@ -277,14 +300,19 @@ static void handle(int fd, int port) {
     const ssize_t n = recv(fd, buf, sizeof buf, 0);
     if (n <= 0) return;
     const std::string req(buf, static_cast<size_t>(n));
-    std::istringstream first(req);
+    const size_t header_end = req.find("\r\n\r\n");
+    if (header_end == std::string::npos) return reply(fd, "400 Bad Request", "text/plain", "Bad Request");
+
+    const std::string header_block = req.substr(0, header_end);
+    std::istringstream first(header_block);
     std::string method, target;
     first >> method >> target;
+    const auto headers = parse_headers(header_block);
 
-    // chỉ chấp nhận đúng địa chỉ cục bộ, tránh trang web khác gọi vào
-    const std::string suffix = ":" + std::to_string(port) + "\r\n";
-    if (req.find("Host: 127.0.0.1" + suffix) == std::string::npos &&
-        req.find("Host: localhost" + suffix) == std::string::npos)
+    // chỉ chấp nhận đúng địa chỉ cục bộ ở HTTP header (không tìm trong body), tránh trang web khác gọi vào
+    const std::string pstr = std::to_string(port);
+    const std::string host = headers.count("host") ? headers.at("host") : "";
+    if (host != "127.0.0.1:" + pstr && host != "localhost:" + pstr)
         return reply(fd, "403 Forbidden", "text/plain", "Forbidden");
 
     const size_t q = target.find('?');
@@ -304,7 +332,16 @@ static void handle(int fd, int port) {
         const json s = {{"running", child > 0}, {"key", run_key}, {"exit", run_exit}, {"log", log}};
         return reply(fd, "200 OK", "application/json", s.dump(-1, ' ', false, json::error_handler_t::replace));
     }
-    if (method == "POST" && path == "/run" && !key.empty() && req.find("X-EASM: 1") != std::string::npos) {
+    if (method == "POST" && path == "/run" && !key.empty()) {
+        const bool has_csrf = headers.count("x-easm") && headers.at("x-easm") == "1";
+        const bool ok_origin = !headers.count("origin") ||
+                               headers.at("origin") == "http://127.0.0.1:" + pstr ||
+                               headers.at("origin") == "http://localhost:" + pstr;
+        const bool ok_fetch = !headers.count("sec-fetch-site") ||
+                              headers.at("sec-fetch-site") == "same-origin" ||
+                              headers.at("sec-fetch-site") == "none";
+        if (!has_csrf || !ok_origin || !ok_fetch)
+            return reply(fd, "403 Forbidden", "text/plain", "Forbidden");
         if (child > 0) return reply(fd, "409 Conflict", "text/plain", "Đang chạy " + run_key + ", hãy đợi xong");
         start_run(key, param(query, "mode") == "fast");
         return reply(fd, "200 OK", "text/plain", "OK");
